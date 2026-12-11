@@ -26,7 +26,10 @@ func acquireFileLock(path string) (*fileLock, error) {
 	err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 	if err != nil {
 		f.Close()
-		return nil, fmt.Errorf("another instance of astrocam-go is already running (lock file: %s)", path)
+		if err == syscall.EWOULDBLOCK {
+			return nil, fmt.Errorf("%w (lock file: %s)", errLockBusy, path)
+		}
+		return nil, fmt.Errorf("could not lock %s: %w", path, err)
 	}
 
 	return &fileLock{file: f}, nil

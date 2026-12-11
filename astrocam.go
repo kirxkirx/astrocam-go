@@ -170,6 +170,9 @@ type AstroCam struct {
 	queuedCount      int                          // how many archives are waiting, for the status lines
 	queuedBytes      int64                        // their total size
 
+	deletePackedImages bool
+	stranded           map[string]os.FileInfo // retained camera files; deletion mode remembers which versions were packed
+
 	// Everything below feeds the status lines printed at the end of each cycle.
 	// The zero value of each field means "nothing known yet", so an AstroCam
 	// built by hand in a test needs none of it set.
@@ -187,7 +190,6 @@ type AstroCam struct {
 	openFields     map[string]bool // fields that had new images within visitGap on the previous scan
 	leftoversTold  bool            // the summary of old incomplete sets has been printed
 	strayCount     int             // recent FITS files that match no field in areas.txt
-	stranded       map[string]bool // images of uploaded archives that could not leave the camera folder
 	strayTold      int             // how many there were when they were last explained
 	strayToldCycle int             // the cycle in which they were last explained
 }
@@ -250,6 +252,14 @@ func findConfigFile(filename string) (string, error) {
 }
 
 func loadConfig() *Config {
+	configPath, err := findConfigFile("config.env")
+	if err != nil {
+		log.Printf("Warning: Could not find config.env: %v", err)
+	}
+	return readConfig(configPath)
+}
+
+func readConfig(configPath string) *Config {
 	config := &Config{
 		Interval:          DEFAULT_INTERVAL, // Use default instead of hardcoded 180
 		RequestedInterval: DEFAULT_INTERVAL, // Initialize both to default
@@ -257,10 +267,7 @@ func loadConfig() *Config {
 		ArchiveMode:       "auto", // default
 	}
 
-	// Look for config.env in executable directory first, then current directory
-	configPath, err := findConfigFile("config.env")
-	if err != nil {
-		log.Printf("Warning: Could not find config.env: %v", err)
+	if configPath == "" {
 		return config
 	}
 
@@ -554,7 +561,6 @@ func NewAstroCam(testMode bool) (*AstroCam, error) {
 		ac.areaPatterns = append(ac.areaPatterns, re)
 	}
 
-	ac.finishPartialCopies()
 	return ac, nil
 }
 
@@ -719,8 +725,8 @@ func (ac *AstroCam) scanDir(dir string, stamps map[string]fileStamp) dirScan {
 			found.pending = append(found.pending, pendingFrame{area: area, name: name, mtime: now.mtime})
 			continue
 		}
-		obs, hasObs, complete := isCompleteFITS(path, now.size)
-		if !complete {
+		frame := candidate{path: path, name: name, size: now.size, mtime: now.mtime}
+		if !frame.readFITS(ac.deletePackedImages) {
 			if !before.reported {
 				fmt.Printf("INFO: %s is not a complete FITS file (%d bytes); it will not be packed until it is rewritten\n",
 					path, now.size)
@@ -730,22 +736,16 @@ func (ac *AstroCam) scanDir(dir string, stamps map[string]fileStamp) dirScan {
 			found.pending = append(found.pending, pendingFrame{area: area, name: name, mtime: now.mtime})
 			continue
 		}
+		if original := ac.stranded[path]; original != nil && imageStillMatches(path, original) {
+			continue
+		}
 		// Already delivered under this name; never pack it a second time.
 		if _, err := os.Stat(filepath.Join(ac.config.ProcessedDirectory, name)); err == nil {
 			continue
 		}
 
-		named, hasNamed := parseFrameTime(name)
-		found.ready[area] = append(found.ready[area], candidate{
-			path:     path,
-			name:     name,
-			obs:      obs,
-			hasObs:   hasObs,
-			named:    named,
-			hasNamed: hasNamed,
-			size:     now.size,
-			mtime:    now.mtime,
-		})
+		frame.named, frame.hasNamed = parseFrameTime(name)
+		found.ready[area] = append(found.ready[area], frame)
 	}
 	return found
 }
@@ -905,7 +905,7 @@ func plural(n int, one, many string) string {
 // that another program took away fails too, and so does one whose rename went
 // through but reported an error. Whether the archive may then be thrown away
 // is for the caller to decide (see allOfferedAgain).
-func (ac *AstroCam) moveImages(files []string) ([]string, error) {
+func (ac *AstroCam) moveImages(files []string, packed map[string]os.FileInfo, deleteMoved bool) ([]string, error) {
 	const maxRetries = 2
 
 	var failed []string
@@ -917,26 +917,35 @@ func (ac *AstroCam) moveImages(files []string) ([]string, error) {
 			basename := filepath.Base(file)
 			targetPath := filepath.Join(ac.config.ProcessedDirectory, basename)
 
-			if _, err := os.Stat(targetPath); err == nil {
-				fmt.Printf("Error: %s already exists in the processed directory; leaving the camera copy in place\n",
-					basename)
-				lastErr = fmt.Errorf("%s already exists in the processed directory", basename)
+			if _, err := os.Lstat(targetPath); !os.IsNotExist(err) {
+				if err == nil {
+					err = fmt.Errorf("%s already exists in the processed directory", basename)
+				}
+				fmt.Printf("Error: %v. Leaving the camera copy in place.\n", err)
+				lastErr = err
 				failed = append(failed, file)
 				continue
 			}
 
+			original := packed[file]
+			if original != nil && !imageStillMatches(file, original) {
+				lastErr = fmt.Errorf("%s changed after packing; keeping the image and its archive", file)
+				fmt.Println(lastErr)
+				failed = append(failed, file)
+				continue
+			}
 			err := renameImage(file, targetPath)
 			if errors.Is(err, errCrossDevice) {
 				// The processed folder is on another drive, where a rename
 				// cannot go. That used to fail every move, throw away every
 				// archive and upload nothing at all.
 				var copied bool
-				copied, err = moveAcrossDrives(file, targetPath)
+				copied, err = moveAcrossDrives(file, targetPath, original, deleteMoved)
 				if copied {
 					// The image is safely in the processed folder; its name
 					// there keeps a leftover original from being packed again.
 					if err != nil {
-						fmt.Printf("Warning: %s was copied into the processed directory, but the original could not be deleted (%v). It is not packed again; delete it by hand.\n",
+						fmt.Printf("Warning: %s was copied into the processed directory, but the camera file could not be deleted safely (%v). Keeping both files. Check them before moving either.\n",
 							basename, err)
 					}
 					continue
@@ -947,6 +956,19 @@ func (ac *AstroCam) moveImages(files []string) ([]string, error) {
 					basename, attempt, maxRetries, err)
 				lastErr = err
 				failed = append(failed, file)
+			} else if deleteMoved {
+				if !imageStillMatches(targetPath, original) {
+					lastErr = restoreImage(targetPath, file, errPackedImageChanged)
+					fmt.Printf("Warning: %v\n", lastErr)
+					failed = append(failed, file)
+					continue
+				}
+				remaining, err := os.Lstat(file)
+				if (err != nil && !os.IsNotExist(err)) || (err == nil && os.SameFile(original, remaining)) {
+					fmt.Printf("Warning: keeping %s because the camera copy may still be present.\n", targetPath)
+					continue
+				}
+				removeMovedImage(targetPath, original)
 			}
 		}
 
@@ -975,6 +997,77 @@ var moveRetryDelay = 3 * time.Second
 // so that the tests can make it fail the way a rename to another drive does.
 var renameImage = os.Rename
 
+// Stat an open handle so the identity remains available after a rename on
+// Windows. All snapshots live only for the duration of packing this visit.
+func imageFileInfo(path string) (os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+func imageStillMatches(path string, expected os.FileInfo) bool {
+	current, err := os.Lstat(path)
+	return err == nil && sameImage(expected, current)
+}
+
+func sameImage(expected, current os.FileInfo) bool {
+	return current.Mode().IsRegular() && os.SameFile(expected, current) &&
+		expected.Size() == current.Size() && expected.ModTime().Equal(current.ModTime())
+}
+
+var errPackedImageChanged = errors.New("the file changed after packing")
+
+// Restore a file without overwriting a new exposure that now uses its name.
+// If the volume cannot create hard links, the named recovery copy stays.
+func restoreImage(saved, original string, cause error) error {
+	if err := os.Link(saved, original); err != nil {
+		return fmt.Errorf("%w. Inspect the file saved at %s (could not restore %s: %v)", cause, saved, original, err)
+	}
+	if err := os.Remove(saved); err != nil {
+		return fmt.Errorf("%w. Restored %s, with an extra copy at %s", cause, original, saved)
+	}
+	return fmt.Errorf("%w. Restored %s", cause, original)
+}
+
+// A camera can reuse a pathname between a stat and an unlink. Claim the
+// current file under a private name on its own volume, then check what moved.
+// A crash here can leave a loose FITS in .astrocam-moving-*; the verified
+// archive was published and flushed before this function was called.
+func removePackedFile(path string, expected os.FileInfo) error {
+	current, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !sameImage(expected, current) {
+		return fmt.Errorf("%w: %s", errPackedImageChanged, path)
+	}
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".astrocam-moving-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(dir) // only removes an empty directory
+	saved := filepath.Join(dir, filepath.Base(path))
+	if err := os.Rename(path, saved); err != nil {
+		return err
+	}
+	if !imageStillMatches(saved, expected) {
+		return restoreImage(saved, path, errPackedImageChanged)
+	}
+	if err := os.Remove(saved); err != nil {
+		return restoreImage(saved, path, err)
+	}
+	return nil
+}
+
+func removeMovedImage(dst string, expected os.FileInfo) {
+	if err := removePackedFile(dst, expected); err != nil {
+		fmt.Printf("Warning: keeping packed FITS %s: %v\n", dst, err)
+	}
+}
+
 // moveAcrossDrives moves an image to another drive or filesystem, where a
 // rename cannot take it: it copies the file next to its destination under a
 // temporary name, makes sure every byte is on the disk, renames the copy into
@@ -983,7 +1076,7 @@ var renameImage = os.Rename
 //
 // copied reports whether the destination now holds a complete copy. It can be
 // true together with an error, when the original could not be deleted.
-func moveAcrossDrives(src, dst string) (copied bool, err error) {
+func moveAcrossDrives(src, dst string, packed os.FileInfo, deleteMoved bool) (copied bool, err error) {
 	in, err := os.Open(src)
 	if err != nil {
 		return false, err
@@ -992,6 +1085,10 @@ func moveAcrossDrives(src, dst string) (copied bool, err error) {
 	if err != nil {
 		in.Close()
 		return false, err
+	}
+	if packed != nil && !sameImage(packed, info) {
+		in.Close()
+		return false, fmt.Errorf("%w: %s", errPackedImageChanged, src)
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*"+partialCopySuffix)
@@ -1019,6 +1116,13 @@ func moveAcrossDrives(src, dst string) (copied bool, err error) {
 	// the temporary file was created readable by this user alone.
 	os.Chmod(tmp.Name(), info.Mode().Perm())
 	os.Chtimes(tmp.Name(), info.ModTime(), info.ModTime())
+	var copyInfo os.FileInfo
+	if deleteMoved {
+		copyInfo, err = imageFileInfo(tmp.Name())
+		if err != nil {
+			fmt.Printf("Warning: keeping the processed copy of %s; could not identify the staged copy: %v\n", src, err)
+		}
+	}
 	if err := os.Rename(tmp.Name(), dst); err != nil {
 		os.Remove(tmp.Name())
 		return false, err
@@ -1027,10 +1131,24 @@ func moveAcrossDrives(src, dst string) (copied bool, err error) {
 	// Best effort: some filesystems cannot sync a folder, and on Windows this
 	// does nothing; finishPartialCopies at the next start covers the rest.
 	syncDir(filepath.Dir(dst))
-	if err := os.Remove(src); err != nil {
+	if deleteMoved {
+		return finishPackedCopy(src, dst, packed, copyInfo)
+	}
+	return true, os.Remove(src)
+}
+
+func finishPackedCopy(src, dst string, original, copyInfo os.FileInfo) (bool, error) {
+	err := removePackedFile(src, original)
+	if err != nil && !errors.Is(err, errPackedImageChanged) && !os.IsNotExist(err) {
+		// A locked camera original needs the processed copy as a duplicate guard.
 		return true, err
 	}
-	return true, nil
+	if copyInfo != nil {
+		// The archive holds the old exposure. Free its processed name even
+		// when the camera has already written a new exposure under that name.
+		removeMovedImage(dst, copyInfo)
+	}
+	return err == nil, err
 }
 
 // partialCopySuffix ends the name of a copy that moveAcrossDrives has not
@@ -1102,18 +1220,15 @@ func (ac *AstroCam) createZipArchive(archiveFileName string, files []string) err
 	if err != nil {
 		return fmt.Errorf("failed to create archive file: %w", err)
 	}
-	defer outFile.Close()
-
 	zipWriter := zip.NewWriter(outFile)
-	defer zipWriter.Close()
 
 	for _, filename := range files {
 		if err := ac.addFileToZip(zipWriter, filename); err != nil {
+			outFile.Close()
 			return fmt.Errorf("failed to add file %s to archive: %w", filename, err)
 		}
 	}
-
-	return nil
+	return errors.Join(zipWriter.Close(), outFile.Close())
 }
 
 // addFileToZip adds a single file to the zip archive
@@ -1474,10 +1589,22 @@ func (ac *AstroCam) packVisit(area string, visit []candidate) (string, error) {
 
 	names := make([]string, len(visit))
 	paths := make([]string, len(visit))
+	var packed map[string]os.FileInfo
+	if ac.deletePackedImages {
+		packed = make(map[string]os.FileInfo, len(visit))
+	}
 	for i, c := range visit {
 		fmt.Printf("Processing file: %s\n", c.path)
 		names[i] = c.name
 		paths[i] = c.path
+		if packed != nil {
+			current := c
+			if c.source == nil || !current.readFITS(true) || !os.SameFile(c.source, current.source) ||
+				c.hasObs != current.hasObs || !c.obs.Equal(current.obs) {
+				return ERROR, fmt.Errorf("could not confirm %s is still the complete FITS image selected by the scan", c.path)
+			}
+			packed[c.path] = c.source
+		}
 	}
 
 	// Frames of one visit normally share a folder, and then they are archived
@@ -1578,21 +1705,25 @@ func (ac *AstroCam) packVisit(area string, visit []candidate) (string, error) {
 	}
 
 	// Only a complete, tested archive becomes visible to the upload loop.
-	if err := os.Rename(incomingPath, finalPath); err != nil {
+	if err := publishArchive(incomingPath, finalPath); err != nil {
 		os.Remove(incomingPath)
 		return ERROR, fmt.Errorf("could not move the finished archive into %s: %w", ac.tempDirectory, err)
 	}
 
 	// From here on images leave the camera folder, so the archive should be
 	// on the disk first: after a power cut it may be their only copy. This is
-	// best effort and never a reason to hold back the archive.
-	if err := syncFile(finalPath); err != nil {
-		fmt.Printf("Warning: could not make sure archive %s is on the disk: %v\n", filepath.Base(finalPath), err)
+	// best effort for upload, but a successful flush is required for deletion.
+	var notMoved []string
+	flushErr := flushArchive(finalPath)
+	if flushErr != nil {
+		fmt.Printf("Warning: could not make sure archive %s is on the disk: %v. Keeping the loose FITS.\n", filepath.Base(finalPath), flushErr)
 	}
-	syncDir(ac.tempDirectory)
-
-	notMoved, err := ac.moveImages(paths)
-	if len(notMoved) == len(paths) && ac.allOfferedAgain(paths) {
+	if ac.deletePackedImages && flushErr != nil {
+		notMoved, err = paths, flushErr
+	} else {
+		notMoved, err = ac.moveImages(paths, packed, ac.deletePackedImages)
+	}
+	if !ac.deletePackedImages && len(notMoved) == len(paths) && ac.allOfferedAgain(paths) {
 		// Every frame is still in the camera directory, and will be offered
 		// again by the next scan, so this archive is not the only copy of
 		// anything. Throw it away rather than deliver the same visit again on
@@ -1619,7 +1750,7 @@ func (ac *AstroCam) packVisit(area string, visit []candidate) (string, error) {
 			plural(len(vanished), "image", "images"), filepath.Base(finalPath))
 	}
 	if len(doubled) > 0 {
-		fmt.Printf("Warning: %s of archive %s reached the processed directory but also stayed in the camera folder; they are not packed again. Delete them from the camera folder by hand:\n",
+		fmt.Printf("Warning: %s of archive %s have names in both the camera and processed folders. Check both copies before clearing the camera folder:\n",
 			plural(len(doubled), "image", "images"), filepath.Base(finalPath))
 		for _, path := range doubled {
 			fmt.Printf("  - %s\n", path)
@@ -1629,13 +1760,13 @@ func (ac *AstroCam) packVisit(area string, visit []candidate) (string, error) {
 		fmt.Printf("Warning: archive %s will be uploaded, but %s could not be moved into the processed directory (%v):\n",
 			filepath.Base(finalPath), plural(len(stranded), "of its images", "of its images"), err)
 		if ac.stranded == nil {
-			ac.stranded = make(map[string]bool)
+			ac.stranded = make(map[string]os.FileInfo)
 		}
 		for _, path := range stranded {
 			fmt.Printf("  - %s\n", path)
-			ac.stranded[path] = true
+			ac.stranded[path] = packed[path]
 		}
-		fmt.Printf("  Move them there by hand, or they may be sent a second time or reported as an incomplete visit.\n")
+		fmt.Println("  Check these files before restarting the uploader or moving them by hand.")
 	}
 
 	return finalPath, nil
@@ -1655,6 +1786,16 @@ func (ac *AstroCam) allOfferedAgain(paths []string) bool {
 		}
 	}
 	return true
+}
+
+// Keep the archive even if the filesystem cannot confirm durability. In that
+// case deletion mode leaves the images untouched in the camera directory.
+var flushArchive = func(path string) error {
+	if err := syncFile(path); err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	return errors.Join(syncDir(dir), syncDir(filepath.Dir(dir)))
 }
 
 // syncFile makes sure that everything written to a file is on the disk. The
@@ -1738,19 +1879,49 @@ func (ac *AstroCam) hasCredentials() bool {
 	return ac.config.Username != "" && ac.config.Password != ""
 }
 
-// uploadResponseIndicatesSuccess reports whether a 2xx upload response body
-// actually confirms success. upload.py returns HTTP 200 even for several POST
-// failures (it only sets a non-2xx status for out-of-disk-space), so success is
-// recognized by a positive marker: the redirect page printed on success
-// ("Upload successful") or an explicit UNMW_STATUS:OK from a newer server. An
-// explicit UNMW_STATUS:ERROR always counts as failure.
-func uploadResponseIndicatesSuccess(body string) bool {
-	lower := strings.ToLower(body)
-	if strings.Contains(lower, "unmw_status:error") {
-		return false
+var uploadReplyMarkers = regexp.MustCompile(`(?i)UNMW_STATUS:(?:OK|ERROR|WARNING)|Upload successful`)
+
+// Read the entire 2xx reply. A late error or a broken connection can follow
+// either success marker. Keep a short excerpt for diagnostics.
+func readUploadReply(body io.Reader) (confirmed, warning bool, detail string, err error) {
+	const maxDetail = 4096
+	const overlap = len("UNMW_STATUS:WARNING") - 1
+	buf := make([]byte, 32*1024)
+	var excerpt []byte
+	var carry int
+	var rejected bool
+	for {
+		n, err := body.Read(buf[carry:])
+		part := buf[:carry+n]
+		start := carry
+		for _, at := range uploadReplyMarkers.FindAllIndex(part, -1) {
+			var highlight bool
+			switch strings.ToLower(string(part[at[0]:at[1]])) {
+			case "unmw_status:error":
+				highlight, rejected = !rejected, true
+			case "unmw_status:warning":
+				highlight, warning = !warning && !rejected, true
+			case "unmw_status:ok", "upload successful":
+				confirmed = true
+			}
+			// Keep the reason that follows a late warning or error.
+			if highlight && len(excerpt)+at[0]-start > maxDetail/2 {
+				excerpt = excerpt[:0]
+				start = at[0]
+			}
+		}
+		add := part[start:]
+		excerpt = append(excerpt, add[:min(len(add), maxDetail-len(excerpt))]...)
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return err == nil && confirmed && !rejected, warning, strings.TrimSpace(string(excerpt)), err
+		}
+		// A marker can straddle any two reads.
+		carry = min(overlap, len(part))
+		copy(buf, part[len(part)-carry:])
 	}
-	return strings.Contains(lower, "upload successful") ||
-		strings.Contains(lower, "unmw_status:ok")
 }
 
 // humanBytes renders a byte count the way an operator reads it.
@@ -1992,10 +2163,6 @@ func (ac *AstroCam) uploadFile(filePath, server string) error {
 	fmt.Printf("  upload: %s delivered and answered in %v\n",
 		humanBytes(prog.total), time.Since(started).Round(time.Second))
 
-	// Read response body to detect disk space warnings/errors
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	bodyStr := string(bodyBytes)
-
 	// Check response.
 	//
 	// A 2xx status alone does NOT mean the upload succeeded: upload.py returns
@@ -2006,21 +2173,27 @@ func (ac *AstroCam) uploadFile(filePath, server string) error {
 	// success marker; otherwise return an error so the caller keeps the local
 	// archive for retry instead of deleting it.
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		if uploadResponseIndicatesSuccess(bodyStr) {
-			if strings.Contains(bodyStr, "UNMW_STATUS:WARNING") {
-				fmt.Printf("WARNING from server: %s\n", strings.TrimSpace(bodyStr))
+		confirmed, warning, detail, readErr := readUploadReply(resp.Body)
+		if readErr != nil {
+			return fmt.Errorf("incomplete upload acknowledgment: %w", readErr)
+		}
+		if confirmed {
+			if warning {
+				fmt.Printf("WARNING from server: %s\n", detail)
 			}
 			fmt.Printf("Successfully uploaded: %s\n", filepath.Base(filePath))
 			return nil
 		}
 		// 2xx but no success marker -> the server rejected or failed the upload.
 		return fmt.Errorf("upload not confirmed by server (HTTP %d): %s",
-			resp.StatusCode, strings.TrimSpace(bodyStr))
+			resp.StatusCode, detail)
 	}
 
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	bodyStr := strings.TrimSpace(string(bodyBytes))
 	// Specific handling for 507 Insufficient Storage
 	if resp.StatusCode == 507 {
-		return fmt.Errorf("server out of disk space (status 507): %s", strings.TrimSpace(bodyStr))
+		return fmt.Errorf("server out of disk space (status 507): %s", bodyStr)
 	}
 
 	// Include the response body so the caller can classify the cause (e.g. a
@@ -2030,7 +2203,7 @@ func (ac *AstroCam) uploadFile(filePath, server string) error {
 	uploadErr := &httpStatusError{
 		code:     resp.StatusCode,
 		status:   resp.Status,
-		body:     strings.TrimSpace(bodyStr),
+		body:     bodyStr,
 		location: resp.Header.Get("Location"),
 	}
 	if ac.testMode {
@@ -3180,10 +3353,10 @@ func (ac *AstroCam) notePacking(area string, err error, packed, attempted bool) 
 	// Images left behind by a partial move are forgotten once a person (or a
 	// later archive) has taken them out of the camera folder, or once their
 	// name is in the processed folder, which keeps them from being sent again.
-	for path := range ac.stranded {
+	for path, original := range ac.stranded {
 		_, inCamera := os.Stat(path)
 		_, inProcessed := os.Stat(filepath.Join(ac.config.ProcessedDirectory, filepath.Base(path)))
-		if inCamera != nil || inProcessed == nil {
+		if os.IsNotExist(inCamera) || inProcessed == nil || (original != nil && inCamera == nil && !imageStillMatches(path, original)) {
 			delete(ac.stranded, path)
 		}
 	}
@@ -3213,10 +3386,9 @@ func (ac *AstroCam) notePacking(area string, err error, packed, attempted bool) 
 	case len(ac.stranded) > 0:
 		ac.setCondition(conditionPacking, "WARNING", strandedReason,
 			strandedDetail(ac.stranded),
-			"uploading as usual. These images went out in an archive already: move them "+
-				"into the processed folder by hand, or they may be sent a second time or be "+
-				"reported as an incomplete visit. This warning ends when they are gone from "+
-				"the camera folder.",
+			"uploading as usual. These images are already packed. Inspect them before "+
+				"restarting the uploader or moving them into the processed folder by hand. "+
+				"This warning ends when they are gone from the camera folder.",
 			time.Time{})
 	case packed:
 		ac.clearCondition(conditionPacking, "images are being packed again")
@@ -3225,13 +3397,13 @@ func (ac *AstroCam) notePacking(area string, err error, packed, attempted bool) 
 	}
 }
 
-// strandedReason names the warning about images that were packed and uploaded
+// strandedReason names the warning about images that were packed
 // but could not be moved out of the camera folder.
-const strandedReason = "Uploaded images are still in the camera folder"
+const strandedReason = "Packed images are still in the camera folder"
 
 // strandedDetail names the images left in the camera folder, the first few in
 // full and the rest counted.
-func strandedDetail(stranded map[string]bool) string {
+func strandedDetail(stranded map[string]os.FileInfo) string {
 	paths := make([]string, 0, len(stranded))
 	for path := range stranded {
 		paths = append(paths, path)
@@ -3354,7 +3526,7 @@ func (ac *AstroCam) checkLeftoverArchives() {
 			fmt.Printf("  could not move it aside: %v\n", err)
 			continue
 		}
-		fmt.Printf("  moved to %s, nothing deleted. Frames still in the camera directory are packed again normally.\n", badDir)
+		fmt.Printf("  moved to %s. Keep this archive for recovery; it may be the only copy of its frames.\n", badDir)
 	}
 }
 
@@ -3400,7 +3572,7 @@ func (ac *AstroCam) programLoop() {
 	ac.checkTestTimeout()
 }
 
-func (ac *AstroCam) run() {
+func (ac *AstroCam) run(installDir string) error {
 	fmt.Println("========================================")
 	if ac.testMode {
 		fmt.Println("ASTROCAM TEST MODE - AUTOMATED TESTING")
@@ -3433,6 +3605,11 @@ func (ac *AstroCam) run() {
 	fmt.Printf("  Files per archive: %d\n", ac.config.Count)
 	fmt.Printf("  Camera directory: %s\n", ac.config.CameraDirectory)
 	fmt.Printf("  Processed directory: %s\n", ac.config.ProcessedDirectory)
+	if ac.deletePackedImages {
+		fmt.Println("  Loose FITS: delete newly moved images after the archive is verified and flushed to disk.")
+	} else {
+		fmt.Println("  Loose FITS: keep images in the processed directory.")
+	}
 	fmt.Printf("  Temp directory: %s\n", ac.tempDirectory)
 	// Which archive format is used is nobody's concern unless SAI_ARCHIVE_MODE
 	// was set to force one: the server takes both, and the line that reports
@@ -3468,6 +3645,7 @@ func (ac *AstroCam) run() {
 
 	sigChan := make(chan os.Signal, 2)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
 	go func() {
 		sig := <-sigChan
 		fmt.Printf("\nStop requested (%v). Stopping...\n", sig)
@@ -3483,6 +3661,16 @@ func (ac *AstroCam) run() {
 	// Use the actual interval (with minimum enforcement)
 	ticker := time.NewTicker(ac.cycleInterval())
 	defer ticker.Stop()
+
+	// Signal local readiness before inspecting old files or contacting the server.
+	if !ac.testMode {
+		ready, err := lockBefore(readyLockPath(installDir, ac.deletePackedImages), time.Now().Add(startupTimeout))
+		if err != nil {
+			return fmt.Errorf("could not announce uploader startup: %w", err)
+		}
+		defer ready.release()
+	}
+	ac.finishPartialCopies()
 
 	// Archives left by an earlier run are checked once, before the first
 	// cycle, so a damaged one does not slow down every cycle that follows.
@@ -3511,6 +3699,7 @@ func (ac *AstroCam) run() {
 	default:
 		fmt.Printf("astrocam-go stopped. No archive was waiting to be uploaded.\n")
 	}
+	return nil
 }
 
 // Version is set by build flags during release builds
@@ -3550,16 +3739,16 @@ func buildLabel() string {
 }
 
 func main() {
-	// Disable Windows QuickEdit mode first thing to prevent console freezing
-	// This function is implemented in platform-specific files (quickedit_*.go)
-	disableQuickEditMode()
-
-	// Define all flags consistently using flag package
 	testMode := flag.Bool("test", false, "Run in test mode (exit on errors, timeout after 2 minutes)")
 	showVersion := flag.Bool("version", false, "Show version information")
-
-	// Parse all flags
+	ensure := flag.Bool("ensure-running", false, "Start an independent uploader if needed and return when it is ready")
+	cleanup := flag.Bool("delete-packed-images", false, "Delete newly moved FITS after their local archive is verified and flushed")
 	flag.Parse()
+	if flag.NArg() != 0 || (*testMode && *ensure) {
+		fmt.Fprintln(os.Stderr, "Use named options only. --ensure-running requires normal operation and cannot be combined with --test.")
+		flag.Usage()
+		os.Exit(2)
+	}
 
 	// Handle version flag after parsing
 	if *showVersion {
@@ -3571,22 +3760,34 @@ func main() {
 		return
 	}
 
-	// Acquire a file lock to prevent multiple instances from running simultaneously.
-	// The lock file is placed next to the executable (or in the current directory as fallback).
-	lockPath := "astrocam.lock"
-	if execPath, err := os.Executable(); err == nil {
-		lockPath = filepath.Join(filepath.Dir(execPath), lockPath)
-	}
-	lock, err := acquireFileLock(lockPath)
+	exe, err := os.Executable()
 	if err != nil {
-		log.Fatalf("%v", err)
+		log.Fatal(err)
+	}
+	dir := filepath.Dir(exe)
+	disableQuickEditMode()
+	if *ensure {
+		err = ensureRunning(exe, *cleanup)
+	} else {
+		err = runWorker(dir, *testMode, *cleanup)
+	}
+	if err != nil {
+		recordStartupError(dir, err)
+		log.Fatal(err)
+	}
+}
+
+func runWorker(dir string, testMode, deletePacked bool) error {
+	lock, err := acquireFileLock(filepath.Join(dir, "astrocam.lock"))
+	if err != nil {
+		return err
 	}
 	defer lock.release()
 
-	app, err := NewAstroCam(*testMode)
+	app, err := NewAstroCam(testMode)
 	if err != nil {
-		log.Fatalf("Initialization failed: %v", err)
+		return fmt.Errorf("initialization failed: %w", err)
 	}
-
-	app.run()
+	app.deletePackedImages = deletePacked
+	return app.run(dir)
 }

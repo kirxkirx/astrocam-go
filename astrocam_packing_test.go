@@ -39,7 +39,15 @@ func pairVisit(t *testing.T, paths ...string) []candidate {
 	t.Helper()
 	var visit []candidate
 	for _, p := range paths {
-		visit = append(visit, candidate{path: p, name: filepath.Base(p), when: mustTime(t, p)})
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frame := candidate{path: p, name: filepath.Base(p), when: info.ModTime(), size: info.Size(), mtime: info.ModTime()}
+		if !frame.readFITS(true) {
+			t.Fatalf("could not read test FITS file %s", p)
+		}
+		visit = append(visit, frame)
 	}
 	return visit
 }
@@ -408,7 +416,7 @@ func TestArchiveIsKeptWhenItsImagesAreAlreadyInTheProcessedFolder(t *testing.T) 
 	if err != nil || !exists(archive) {
 		t.Fatalf("the archive was thrown away although the next scan skips its images for good: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "Delete them from the camera folder") {
+	if !strings.Contains(out, "Check both copies") {
 		t.Errorf("the copies left in the camera folder were not pointed out:\n%s", out)
 	}
 	if len(ac.stranded) != 0 {

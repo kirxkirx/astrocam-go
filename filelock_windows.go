@@ -36,7 +36,7 @@ func acquireFileLock(path string) (*fileLock, error) {
 	}
 
 	ol := new(syscall.Overlapped)
-	r1, _, err := procLockFileEx.Call(
+	r1, _, lockErr := procLockFileEx.Call(
 		f.Fd(),
 		uintptr(lockfileExclusiveLock|lockfileFailImmediately),
 		0,
@@ -45,7 +45,11 @@ func acquireFileLock(path string) (*fileLock, error) {
 	)
 	if r1 == 0 {
 		f.Close()
-		return nil, fmt.Errorf("another instance of astrocam-go is already running (lock file: %s)", path)
+		const errorLockViolation = syscall.Errno(33)
+		if lockErr == errorLockViolation {
+			return nil, fmt.Errorf("%w (lock file: %s)", errLockBusy, path)
+		}
+		return nil, fmt.Errorf("could not lock %s: %w", path, lockErr)
 	}
 
 	return &fileLock{file: f}, nil

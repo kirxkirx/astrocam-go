@@ -57,11 +57,10 @@ whoever runs it:
   So the images of a visit travel together, and two visits are never put into
   one archive. A visit ends when more than 10 minutes pass between one image of
   the field and the next.
-- **Nothing is lost.** Original images are moved aside, never deleted, and an
-  archive is deleted only after the server has confirmed that it has it. While
-  the server is down, full or busy, astrocam-go keeps packing new images, keeps
-  the archives, and delivers them once the server takes them again - an hour
-  later or a week later.
+- **Uploads can wait.** Original images are kept by default, and an archive
+  stays in the queue until the server confirms that it has it. While the server
+  is down, full or busy, astrocam-go keeps packing new images and sends the
+  waiting archives once the server takes them again.
 - **Unattended.** It is one program file that needs nothing else installed. It
   runs for months, and its console says in plain words what it is doing and
   whether anything needs a person.
@@ -173,7 +172,7 @@ SAI_INTERVAL=15
 | `SAI_USERNAME`, `SAI_PASSWORD` | The login for the upload server. Set both, or leave both empty if the server needs no login: with only one of them set, no login is sent. |
 | `SAI_FALLBACK_SERVER` | Optional. A second upload address, used only while `SAI_SERVER` does not answer at all (its network is down, or it is switched off). It does not help when this computer itself is offline. A server that answers, even with an error (busy, full, login refused), is waited for instead. The fallback uses the same login, and it has to be set up for your camera and fields like the main server; its results appear on its own web pages. |
 | `SAI_CAMERA_DIRECTORY` | The folder the imaging software saves the images in, as a full path. Only files directly in it are read, not subfolders. If the path has a date folder (`2026-11-22`) with a folder below it (`LIGHT`), the same folder of every other date beside it is watched too, including dates still to come: give tonight's folder once and never edit it again. If the images are saved directly into the date folder, only that one night is ever watched. |
-| `SAI_PROCESSED_DIRECTORY` | Where the original images go once they are packed, as a full path. They are moved there. To a folder on another drive they are copied, and each original is deleted from the camera folder only once its copy is complete; that takes a little longer. It must not be the camera folder itself. If left empty, a `processed` folder next to the program is used. It grows by every night's images (see [Disk space](#disk-space)). |
+| `SAI_PROCESSED_DIRECTORY` | Where the original images go once they are packed, as a full path. They are moved there. To a folder on another drive they are copied, and each original is deleted from the camera folder only once its copy is complete; that takes a little longer. It must not be the camera folder itself. If left empty, a `processed` folder next to the program is used. It grows by every night's images by default (see [Disk space](#disk-space)). |
 | `SAI_COUNT` | How many images the telescope takes of a field in one visit. Every archive holds exactly this many images of one visit. At least 2; 3 if not set. |
 | `SAI_POSTFIX` | Your camera tag, with a `_` in front of it (`_TTUQ1b1x1`). It goes at the end of every archive name. Use only the tag you were given: the tag of another camera puts your images under that camera. |
 | `SAI_PREFIX` | Text in front of the field name in the archive name. Use `CI_` unless whoever runs the server says otherwise: the source monitoring of the unmw server looks for `<date>_CI_<field>_` in archive names, and the NMW-TexasTech cameras all use it. |
@@ -331,6 +330,35 @@ Watching 5 folders for images:
 - `astrocam-go -test` is only for the automated tests of the program. It is not
   a dry run: it packs, moves and uploads real images like a normal run. To try
   out a new setup, see [Trying it out](#trying-it-out).
+
+### Starting it from a sequence
+
+The Cam2 v9 sequence uses this command in a NINA External Script instruction
+in the Start area. The command uses the Windows installer path.
+
+```text
+"C:\AstroCam\astrocam.exe" --ensure-running --delete-packed-images
+```
+
+`--ensure-running` starts the uploader if needed and waits up to 10 seconds
+for it to confirm startup. If an uploader in the same installation folder is
+already running with the requested settings, the command succeeds without
+opening another window. If it is running with different settings, the command
+reports an error and leaves it running. V9 logs startup errors and continues
+observing. The uploader keeps running in its own visible console when the sequence stops or
+finishes, and can handle later nights. Stop it with Ctrl+C in that console.
+On Linux, `./astrocam-go --ensure-running` starts a detached process and
+appends its output to `astrocam.log` next to the program.
+
+Before using the v9 sequence, stop any old copy once and install the version
+that supports these flags. Preserve `config.env`, `areas.txt` and `temp`
+as in [Upgrading](#upgrading), then let v9 start the worker. Changing the
+deletion setting also takes one restart. A launcher error is
+recorded in `astrocam-startup.log` when the installation folder is writable.
+Startup confirmation checks local readiness. Upload status appears in the
+worker's console or log. If the worker later exits or the computer restarts,
+run the launcher again. `--ensure-running` is for normal operation and
+cannot be combined with `--test`.
 
 ## The console
 
@@ -504,11 +532,10 @@ deletes them; clean them up by hand.
 
 ## Disk space
 
-astrocam-go deletes no image. Every image it packs is moved into the processed
-folder, so the drive that holds it fills by the size of each night's images -
-tens of gigabytes a night for a large camera.
-While the server does not take uploads, the archives in `temp` pile up as well.
-Check the free space every few days:
+By default, astrocam-go keeps the loose FITS it packs in the processed
+folder. That can add tens of gigabytes a night for a large camera. Archives
+in `temp` also pile up while the server is unavailable. Check the free space
+every few days:
 
 - the images in the processed folder have all been packed, and once the second
   status line says `Queue empty`, their archives have reached the server: move
@@ -516,11 +543,27 @@ Check the free space every few days:
 - never delete anything in `temp`: it holds archives that have not been
   uploaded yet.
 
+With `--delete-packed-images`, astrocam-go deletes only the loose FITS it
+successfully moves for a newly packed visit. It first verifies the finished
+archive and flushes it to disk in `temp`. This can happen while the server is
+offline, before the upload is confirmed. The queued archive is then the only
+local copy of those images. If the flush fails or a move or deletion fails,
+loose images can remain. The uploader also keeps a loose file when the
+filesystem cannot confirm its identity after a move. Previously processed
+files and images outside a complete visit are left alone. Omit the flag to
+keep loose FITS.
+
+If the computer stops during a deletion, a loose FITS may remain in a
+`.astrocam-moving-*` folder beside its original path. The uploader creates
+this temporary folder after flushing the archive. Keep any file reported
+there for inspection if the camera has reused the same name.
+
 When the drive with the `temp` folder is full,
 `Images cannot be packed into archives` appears under the status lines. When
-the processed folder is on another drive than the camera folder and that drive
-is full, `Packed images cannot be moved into the processed folder` appears, and
-nothing is uploaded until there is room. When the drive the camera software
+the processed folder is on another drive and that drive fills up, the default
+mode retries the move. With `--delete-packed-images`, the verified archive
+stays queued for upload and the camera files that could not move remain.
+When the drive the camera software
 saves to is full, the camera software cannot save images, and `Last image at`
 stands still.
 
@@ -562,15 +605,15 @@ uploaded and 1 stays.
 
 **`Packed images cannot be moved into the processed folder`.** Another program
 (an image viewer, a virus scanner) has the images open, or the processed folder
-is full or cannot be written to; the `Error: Cannot move file` lines above it
-give the reason. Until the images can be moved, their archive is thrown away
-again on every cycle and nothing of them is uploaded; nothing is lost.
+is full or cannot be written to. The lines above the message give the reason.
+In the default mode, if all originals are still available, the next cycle
+tries the visit again.
 
-**`Uploaded images are still in the camera folder`.** Only some images of an
-archive could be moved, and the archive was uploaded anyway; the box names the
-images left behind. Move them into the processed folder by hand, or they may
-be sent a second time or reported as an incomplete visit. The warning ends when
-they are gone from the camera folder.
+**`Packed images are still in the camera folder`.** The archive is eligible
+for upload and the box names the loose images left behind. In deletion mode
+the running uploader remembers these files. Inspect them before restarting:
+if the same complete visit is still in the camera folder, a new worker can
+pack it again.
 
 **`Images cannot be packed into archives`.** The archive could not be built in
 the `temp` folder, usually because its drive is full; the box shows the error.

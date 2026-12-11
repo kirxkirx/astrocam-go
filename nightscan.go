@@ -41,6 +41,7 @@ type candidate struct {
 	hasNamed bool
 	size     int64
 	mtime    time.Time
+	source   os.FileInfo // identity from the open FITS file when loose images may be deleted
 }
 
 // resolveFrameTimes picks ONE time source for a field and applies it to every
@@ -129,23 +130,39 @@ func parseFrameTime(name string) (time.Time, bool) {
 // that used to be applied after spotting a new file: a frame the camera
 // software is still writing fails it, however long or short the wait.
 func isCompleteFITS(path string, size int64) (obs time.Time, hasObs bool, complete bool) {
-	if size < fitsBlockSize || size%fitsBlockSize != 0 {
-		return time.Time{}, false, false
+	c := candidate{path: path, size: size}
+	complete = c.readFITS(false)
+	return c.obs, c.hasObs, complete
+}
+
+// readFITS checks completeness and records DATE-OBS. When cleanup is enabled,
+// stat the same open file so the selected visit can be checked before packing.
+func (c *candidate) readFITS(identify bool) bool {
+	if c.size < fitsBlockSize || c.size%fitsBlockSize != 0 {
+		return false
 	}
 
-	f, err := os.Open(path)
+	f, err := os.Open(c.path)
 	if err != nil {
-		return time.Time{}, false, false
+		return false
 	}
 	defer f.Close()
 
+	if identify {
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() != c.size || !info.ModTime().Equal(c.mtime) {
+			return false
+		}
+		c.source = info
+	}
 	want, obs, hasObs, ok := readFITSHeader(f)
 	if !ok {
-		return time.Time{}, false, false
+		return false
 	}
+	c.obs, c.hasObs = obs, hasObs
 	// A file carrying extensions is longer than its primary header demands, so
 	// this is a floor rather than an exact length.
-	return obs, hasObs, size >= want
+	return c.size >= want
 }
 
 // readFITSHeader reads the primary header and returns the smallest size the
