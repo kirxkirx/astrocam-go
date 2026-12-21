@@ -11,6 +11,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -48,7 +49,14 @@ const (
 
 	// How long to pause uploads after a server-side rejection, by cause.
 	HIGH_LOAD_PAUSE  = 10 * time.Minute // server reported high system load
-	DISK_SPACE_PAUSE = 1 * time.Hour    // server reported out of disk space
+	DISK_SPACE_PAUSE = 20 * time.Minute // server reported out of disk space
+
+	// Free space on this computer, in GB (1024^3 bytes, as the server counts
+	// them): a warning below the first, an error below the second. The same
+	// defaults as the upload server (WARN_ON_LOW_DISK_SPACE_SOFTLIMIT_KB and
+	// _HARDLIMIT_KB); config.env can change both.
+	DEFAULT_LOW_DISK_SPACE_GB = 100
+	DEFAULT_DISK_FULL_GB      = 5
 
 	// ninaDateFolderOffset is subtracted from the current time to derive the
 	// date component of NINA's default output folder (.../<YYYY-MM-DD>/LIGHT).
@@ -143,7 +151,9 @@ type Config struct {
 	Count              int
 	Prefix             string
 	Postfix            string
-	ArchiveMode        string // "auto", "rar", "zip", "zip-uncompressed"
+	ArchiveMode        string  // "auto", "rar", "zip", "zip-uncompressed"
+	LowDiskSpaceGB     float64 // warn when a drive written to has less free space than this
+	DiskFullGB         float64 // and call it an error below this
 }
 
 type AstroCam struct {
@@ -192,6 +202,13 @@ type AstroCam struct {
 	strayCount     int             // recent FITS files that match no field in areas.txt
 	strayTold      int             // how many there were when they were last explained
 	strayToldCycle int             // the cycle in which they were last explained
+
+	// Free disk space on this computer (localdisk.go).
+	localDisks    []localDisk                                  // the drives written to, as measured this cycle
+	diskSpaceFunc func(string) (string, uint64, uint64, error) // nil means diskSpace; tests replace it
+	diskCheckTold map[string]bool                              // folders whose drive could not be measured, already said
+	diskPending   chan diskMeasurement                         // a measurement still running in the background
+	diskSlowTold  bool                                         // a slow measurement has been mentioned
 }
 
 // problemCondition is a fault that outlasts the moment it happened - the server
@@ -265,6 +282,8 @@ func readConfig(configPath string) *Config {
 		RequestedInterval: DEFAULT_INTERVAL, // Initialize both to default
 		Count:             DEFAULT_COUNT,
 		ArchiveMode:       "auto", // default
+		LowDiskSpaceGB:    DEFAULT_LOW_DISK_SPACE_GB,
+		DiskFullGB:        DEFAULT_DISK_FULL_GB,
 	}
 
 	if configPath == "" {
@@ -354,10 +373,34 @@ func readConfig(configPath string) *Config {
 			if mode != "" {
 				config.ArchiveMode = mode
 			}
+		case "SAI_LOW_DISK_SPACE_GB":
+			config.LowDiskSpaceGB = diskLimitValue(key, value, config.LowDiskSpaceGB)
+		case "SAI_DISK_FULL_GB":
+			config.DiskFullGB = diskLimitValue(key, value, config.DiskFullGB)
 		}
+	}
+	// As on the server: the warning comes no later than the error.
+	if config.LowDiskSpaceGB < config.DiskFullGB {
+		config.LowDiskSpaceGB = config.DiskFullGB
 	}
 
 	return config
+}
+
+// diskLimitValue reads one of the free disk space limits of config.env: a
+// positive number of GB. Anything else keeps the current value, with a warning.
+func diskLimitValue(key, value string, current float64) float64 {
+	if value == "" {
+		return current
+	}
+	val, err := strconv.ParseFloat(value, 64)
+	// From 10 MB to a million GB: anything outside is a typing mistake, and
+	// it would not survive the conversion to bytes.
+	if err != nil || math.IsNaN(val) || val < 0.01 || val > 1e6 {
+		fmt.Printf("Warning: Invalid %s '%s' (0.01 to 1000000 GB), using %g GB\n", key, value, current)
+		return current
+	}
+	return val
 }
 
 func loadAreas() ([]string, error) {
@@ -2343,7 +2386,7 @@ func (ac *AstroCam) hasCondition(kind string) bool {
 func (ac *AstroCam) reportStatus() {
 	var others []*problemCondition
 	// Fixed order, so the same problem always appears in the same place.
-	for _, kind := range []string{conditionDelivery, conditionInput, conditionPacking, conditionTransfer, conditionArchive} {
+	for _, kind := range []string{conditionDelivery, conditionInput, conditionPacking, conditionTransfer, conditionArchive, conditionLocalDisk} {
 		cond := ac.conditions[kind]
 		if cond == nil {
 			continue
@@ -2438,6 +2481,9 @@ func (ac *AstroCam) statusLines(now time.Time) []string {
 		}
 		near = append(near, fmt.Sprintf("%s %s %s.",
 			plural(ac.waitingFields, "field", "fields"), verb, what))
+	}
+	if disk := ac.localDiskSentence(); disk != "" {
+		near = append(near, disk)
 	}
 	lines = append(lines, flowLines(ac.versionGutter(), statusIndent, near)...)
 
@@ -2761,7 +2807,7 @@ func testModeFatalText(reason, detail string) string {
 // pause ending only means it is time to try again, not that the server has
 // room. The condition is cleared when an upload actually succeeds, so a disk
 // that stays full stays on screen as one continuous problem rather than being
-// declared fixed once an hour.
+// declared fixed at every retry.
 func (ac *AstroCam) isUploadPaused() bool {
 	if ac.uploadPauseUntil.IsZero() {
 		return false
@@ -3566,6 +3612,7 @@ func (ac *AstroCam) programLoop() {
 	// The queue is counted again first, because the uploads above have just
 	// changed it (a failure to read it was reported by uploadPhase already).
 	ac.refreshQueue()
+	ac.checkLocalDisk()
 	ac.reportStatus()
 
 	// Check test timeout

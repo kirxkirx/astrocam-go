@@ -177,6 +177,8 @@ SAI_INTERVAL=15
 | `SAI_POSTFIX` | Your camera tag, with a `_` in front of it (`_TTUQ1b1x1`). It goes at the end of every archive name. Use only the tag you were given: the tag of another camera puts your images under that camera. |
 | `SAI_PREFIX` | Text in front of the field name in the archive name. Use `CI_` unless whoever runs the server says otherwise: the source monitoring of the unmw server looks for `<date>_CI_<field>_` in archive names, and the NMW-TexasTech cameras all use it. |
 | `SAI_INTERVAL` | Seconds between two cycles (two looks at the camera folder). At least 15, which is also the default. |
+| `SAI_LOW_DISK_SPACE_GB` | Optional. A warning when a drive of this computer that astrocam-go or the camera software writes to has less free space than this many GB. 100 if not set, as on the upload server. Lower it on a small drive. See [Disk space](#disk-space). |
+| `SAI_DISK_FULL_GB` | Optional. Below this many GB free the warning becomes an error. 5 if not set, as on the upload server. |
 
 A `#` starts a comment, also after a value, so no value - not even a password -
 can contain a `#`. Do not put quotes around values: they would become part of
@@ -375,11 +377,12 @@ could not be deleted.
 
 ### The status lines
 
-Every cycle ends with the status lines, two when all is well:
+Every cycle ends with the status lines, two or three when all is well:
 
 ```
 05:23:13 Server OK at 05:22:58. 38 archives uploaded, last at 05:22:58.
   v0.6.0 Queue empty. Last image at 05:23:02. 1 field waits for its 2nd image.
+         Disk: 412.0 GB free.
 ```
 
 | It says | It means |
@@ -393,6 +396,7 @@ Every cycle ends with the status lines, two when all is well:
 | `Queue empty` | nothing is waiting to be uploaded. Otherwise `3 archives queued, next upload at 05:24:06` |
 | `Last image at 05:23:02` | the newest image of a field from `areas.txt` that astrocam-go has seen. If this time stands still while the telescope is working, the camera software is not saving where, or not naming the files the way, astrocam-go expects |
 | `1 field waits for its 2nd image` | a field has some of its `SAI_COUNT` images, the newest less than 10 minutes old |
+| `Disk: 412.0 GB free` | free space on the drive of this computer that holds the camera, processed and temp folders. When they are on different drives, each drive: `Disks: 412.0 GB free (camera, processed), 63.0 GB free (temp)`. See [Disk space](#disk-space) |
 
 A time more than 12 hours ago is shown with its date (`last at Nov 22 05:14`).
 
@@ -430,26 +434,26 @@ printed when it starts and every 20 cycles (5 minutes at the default 15
 seconds) after that:
 
 ```
-Server is out of disk space. Pausing uploads for 1 hour, will retry after 01:51:12.
+Server is out of disk space. Pausing uploads for 20 minutes, will retry after 01:11:12.
 
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 !!! ERROR: Server is out of disk space
 !!! Started 2026-11-23 00:51:12 (0s ago).
 !!!   Server response: UNMW_STATUS:ERROR ERROR: server myserver is out
 !!!   of disk space, only 4752 MB free at uploads
-!!! What astrocam-go is doing: waiting 1 hour before trying again, and
+!!! What astrocam-go is doing: waiting 20 minutes before trying again, and
 !!! packing new images in the meantime. Nothing is lost: images keep
 !!! being packed here and every archive is retried until the server
 !!! confirms it. To fix it, free disk space on the upload server -
 !!! astrocam-go cannot do that from here. Once there is room it
 !!! carries on by itself at the next retry; restarting it retries at
 !!! once.
-!!! Next retry at 01:51:12 (in 59m 59s).
+!!! Next retry at 01:11:12 (in 19m 59s).
 !!! 1 archive waiting to be delivered (33.4 MB), oldest is
 !!! 2026-11-23_CI_Leo-01-Q2b1x1_005110_TTUQ2b1x1.zip
 !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
 
-00:51:12 !!! SERVER IS OUT OF DISK SPACE for 0s. Next try at 01:51:12.
+00:51:12 !!! SERVER IS OUT OF DISK SPACE for 0s. Next try at 01:11:12.
          12 archives uploaded, last at 00:49:03.
   v0.6.0 1 archive queued. Last image at 00:50:41.
 ```
@@ -471,7 +475,7 @@ and when it is over:
 
 | First status line | What it means | What to do |
 |-------------------|---------------|------------|
-| `SERVER IS OUT OF DISK SPACE` | The server has no room for uploads. Tried again every hour. | Tell whoever runs the server: disk space has to be freed there. Nothing to do on the camera computer. |
+| `SERVER IS OUT OF DISK SPACE` | The server has no room for uploads. Tried again every 20 minutes. | Tell whoever runs the server: disk space has to be freed there. Nothing to do on the camera computer. |
 | `SERVER IS BUSY: SYSTEM LOAD TOO HIGH` | The server is overloaded. Tried again after 10 minutes. | Nothing, unless it lasts for hours. |
 | `SERVER REPORTED A TEMPORARY ERROR` | The server refused for another reason, given in the box. Tried again after 10 minutes. | Tell whoever runs the server if it lasts. |
 | `UPLOAD SERVER IS UNREACHABLE` | No connection to the server at all. Tried again every cycle, and on `SAI_FALLBACK_SERVER` if there is one. | Check the network, that the server is up, and that `SAI_SERVER` is spelled right (a wrong host name looks the same). |
@@ -489,6 +493,7 @@ cycles, for example:
 !!! ERROR 2m 15s: Images cannot be packed into archives
 !!! ERROR 32m 10s: Uploads do not finish within 15 minutes
 !!! WARNING 12m 30s: The server keeps refusing one archive
+!!! WARNING 3h 05m: This computer is running out of disk space
 ```
 
 See [Troubleshooting](#troubleshooting) for what each of them means.
@@ -531,6 +536,22 @@ Images of an incomplete visit stay in the camera folder. astrocam-go never
 deletes them; clean them up by hand.
 
 ## Disk space
+
+astrocam-go measures the free space of the drives that hold the camera
+folder, the processed folder and `temp` on every cycle, and shows it in the
+status lines (`Disk: 412.0 GB free`). When one of them has less than
+`SAI_LOW_DISK_SPACE_GB` (100 GB if not set) free,
+`!!! WARNING ...: This computer is running out of disk space` appears under the
+status lines, with a box that names each drive and its free space; below
+`SAI_DISK_FULL_GB` (5 GB if not set) it becomes an ERROR. These are the limits
+of the upload server. On a small drive, set `SAI_LOW_DISK_SPACE_GB` lower in
+`config.env`, or the warning never goes away. Packing and uploading go on
+either way. The warning is withdrawn, with a `RESOLVED` line, once every
+drive has more than a tenth above `SAI_LOW_DISK_SPACE_GB` free (more than 110
+GB by default), so a drive hovering at the limit does not flicker between the
+two; it is not withdrawn while one of the drives cannot be measured. A folder that
+does not exist yet (tonight's camera folder) is measured through the nearest
+folder above it that does.
 
 By default, astrocam-go keeps the loose FITS it packs in the processed
 folder. That can add tens of gigabytes a night for a large camera. Archives
@@ -618,6 +639,13 @@ pack it again.
 **`Images cannot be packed into archives`.** The archive could not be built in
 the `temp` folder, usually because its drive is full; the box shows the error.
 The images stay in the camera folder and are packed as soon as there is room.
+
+**`This computer is running out of disk space`.** A drive that astrocam-go
+or the camera software writes to has less free space than
+`SAI_LOW_DISK_SPACE_GB` (WARNING) or `SAI_DISK_FULL_GB` (ERROR); the box names
+the drive. Make room as described in [Disk space](#disk-space): the processed
+folder, never `temp`. When the drive simply is that small, lower
+`SAI_LOW_DISK_SPACE_GB` in `config.env` and restart.
 
 **An image is never uploaded and nothing is said.** An image whose name is
 already in the processed folder is treated as sent and skipped. This happens
