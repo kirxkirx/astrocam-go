@@ -26,7 +26,7 @@ import (
 // banner keeps saying since when the drive has been short of space.
 const conditionLocalDisk = "localdisk"
 
-const localDiskReason = "This computer is running out of disk space"
+const localDiskReason = "Low disk space on the computer controlling the camera"
 
 // The warning is withdrawn only once the free space is more than a tenth above
 // the warning limit, so a drive hovering at the limit is not announced and
@@ -235,11 +235,12 @@ func (ac *AstroCam) updateLocalDiskCondition(incomplete bool) {
 		lines = append(lines, fmt.Sprintf("%s (%s): %s free of %s.",
 			rolesText(d.roles), d.path, humanBytes(int64(d.free)), humanBytes(int64(d.total))))
 	}
-	action := "carrying on with packing and uploading. Free disk space on this computer before it runs out: "
+	action := "carrying on with packing and uploading. Free space on the camera computer soon. "
 	if severity == "ERROR" {
-		action = "carrying on with packing and uploading, but this computer is about to run out of disk space. Free some NOW: "
+		action = "carrying on with packing and uploading. Free space on the camera computer NOW. "
 	}
-	action += "on a full drive the camera software cannot save images and new visits cannot be packed. " +
+	action += "Freeing space on the upload server will not clear this warning. " +
+		"On a full drive the camera software cannot save images and new visits cannot be packed. " +
 		"The processed folder is the usual place to make room (see \"Disk space\" in README.md); " +
 		"never delete anything in temp: it holds archives that have not been uploaded yet."
 	ac.setCondition(conditionLocalDisk, severity, localDiskReason, strings.Join(lines, "\n"), action, time.Time{})

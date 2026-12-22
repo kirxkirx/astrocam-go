@@ -177,7 +177,7 @@ SAI_INTERVAL=15
 | `SAI_POSTFIX` | Your camera tag, with a `_` in front of it (`_TTUQ1b1x1`). It goes at the end of every archive name. Use only the tag you were given: the tag of another camera puts your images under that camera. |
 | `SAI_PREFIX` | Text in front of the field name in the archive name. Use `CI_` unless whoever runs the server says otherwise: the source monitoring of the unmw server looks for `<date>_CI_<field>_` in archive names, and the NMW-TexasTech cameras all use it. |
 | `SAI_INTERVAL` | Seconds between two cycles (two looks at the camera folder). At least 15, which is also the default. |
-| `SAI_LOW_DISK_SPACE_GB` | Optional. A warning when a drive of this computer that astrocam-go or the camera software writes to has less free space than this many GB. 100 if not set, as on the upload server. Lower it on a small drive. See [Disk space](#disk-space). |
+| `SAI_LOW_DISK_SPACE_GB` | Optional. A warning when a drive of the camera computer that astrocam-go or the camera software writes to has less free space than this many GB. 100 if not set, as on the upload server. Lower it on a small drive. See [Disk space](#disk-space). |
 | `SAI_DISK_FULL_GB` | Optional. Below this many GB free the warning becomes an error. 5 if not set, as on the upload server. |
 
 A `#` starts a comment, also after a value, so no value - not even a password -
@@ -396,7 +396,7 @@ Every cycle ends with the status lines, two or three when all is well:
 | `Queue empty` | nothing is waiting to be uploaded. Otherwise `3 archives queued, next upload at 05:24:06` |
 | `Last image at 05:23:02` | the newest image of a field from `areas.txt` that astrocam-go has seen. If this time stands still while the telescope is working, the camera software is not saving where, or not naming the files the way, astrocam-go expects |
 | `1 field waits for its 2nd image` | a field has some of its `SAI_COUNT` images, the newest less than 10 minutes old |
-| `Disk: 412.0 GB free` | free space on the drive of this computer that holds the camera, processed and temp folders. When they are on different drives, each drive: `Disks: 412.0 GB free (camera, processed), 63.0 GB free (temp)`. See [Disk space](#disk-space) |
+| `Disk: 412.0 GB free` | free space on the drive of the camera computer that holds the camera, processed and temp folders. When they are on different drives, each drive: `Disks: 412.0 GB free (camera, processed), 63.0 GB free (temp)`. See [Disk space](#disk-space) |
 
 A time more than 12 hours ago is shown with its date (`last at Nov 22 05:14`).
 
@@ -493,7 +493,7 @@ cycles, for example:
 !!! ERROR 2m 15s: Images cannot be packed into archives
 !!! ERROR 32m 10s: Uploads do not finish within 15 minutes
 !!! WARNING 12m 30s: The server keeps refusing one archive
-!!! WARNING 3h 05m: This computer is running out of disk space
+!!! WARNING 3h 05m: Low disk space on the computer controlling the camera
 ```
 
 See [Troubleshooting](#troubleshooting) for what each of them means.
@@ -541,7 +541,7 @@ astrocam-go measures the free space of the drives that hold the camera
 folder, the processed folder and `temp` on every cycle, and shows it in the
 status lines (`Disk: 412.0 GB free`). When one of them has less than
 `SAI_LOW_DISK_SPACE_GB` (100 GB if not set) free,
-`!!! WARNING ...: This computer is running out of disk space` appears under the
+`!!! WARNING ...: Low disk space on the computer controlling the camera` appears under the
 status lines, with a box that names each drive and its free space; below
 `SAI_DISK_FULL_GB` (5 GB if not set) it becomes an ERROR. These are the limits
 of the upload server. On a small drive, set `SAI_LOW_DISK_SPACE_GB` lower in
@@ -640,7 +640,7 @@ pack it again.
 the `temp` folder, usually because its drive is full; the box shows the error.
 The images stay in the camera folder and are packed as soon as there is room.
 
-**`This computer is running out of disk space`.** A drive that astrocam-go
+**`Low disk space on the computer controlling the camera`.** A drive that astrocam-go
 or the camera software writes to has less free space than
 `SAI_LOW_DISK_SPACE_GB` (WARNING) or `SAI_DISK_FULL_GB` (ERROR); the box names
 the drive. Make room as described in [Disk space](#disk-space): the processed

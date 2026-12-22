@@ -2753,7 +2753,7 @@ func operatorAdviceFor(reason string) string {
 			"to the address the server redirects to, then restart astrocam-go."
 	case strings.Contains(lower, "server-side error"):
 		return kept + "The fault is on the server or on a proxy in front of it, and " +
-			"has to be fixed there; nothing needs changing on this computer."
+			"has to be fixed there. No changes are needed on the computer controlling the camera."
 	}
 	return "Nothing is lost: the archives are kept and retried until the server accepts them."
 }
@@ -3157,10 +3157,10 @@ func (ac *AstroCam) noteRefusal(archiveFile string, err error) {
 	switch {
 	case errors.Is(err, errLocalFailure):
 		ac.setCondition(conditionArchive, "WARNING",
-			"An archive cannot be read from this computer's disk",
+			"Cannot read an archive on the computer controlling the camera",
 			fmt.Sprintf("%s could not be read %d times: %v", name, times, err),
 			"retrying it; nothing is deleted. The server has not been sent this archive, "+
-				"so the fault is on this computer: another program may be holding the file "+
+				"so check the camera computer. Another program may be holding the file "+
 				"open, or the disk is failing.",
 			time.Time{})
 	case ac.uploadedCount > ac.refusedAfter[archiveFile]:

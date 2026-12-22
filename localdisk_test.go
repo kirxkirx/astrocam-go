@@ -131,7 +131,7 @@ func TestLocalDiskConditionLevels(t *testing.T) {
 	setFree(free, 60)
 	ac.checkLocalDisk()
 	cond := ac.conditions[conditionLocalDisk]
-	if cond == nil || cond.severity != "WARNING" || cond.reason != localDiskReason {
+	if cond == nil || cond.severity != "WARNING" || cond.reason != "Low disk space on the computer controlling the camera" {
 		t.Fatalf("60 GB free: %+v", cond)
 	}
 	if !strings.Contains(cond.detail, "camera, processed and temp folders") ||

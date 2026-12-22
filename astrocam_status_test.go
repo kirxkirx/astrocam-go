@@ -1086,7 +1086,7 @@ func TestLocalFaultsAreNotBlamedOnTheServerOrTheArchive(t *testing.T) {
 		}
 	})
 	cond := ac.conditions[conditionArchive]
-	if cond == nil || cond.reason != "An archive cannot be read from this computer's disk" {
+	if cond == nil || cond.reason != "Cannot read an archive on the computer controlling the camera" {
 		t.Fatalf("want a local fault reported, got %+v\n%s", cond, out)
 	}
 	if strings.Contains(cond.detail+cond.action, "refus") || strings.Contains(cond.detail, "answer") {
